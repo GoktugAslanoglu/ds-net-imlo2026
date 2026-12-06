@@ -1,89 +1,79 @@
-# DS-Net and Row/Column Offset Recovery
+# Diliberto--Straus Networks (DS-Net)
 
-This repository contains the PyTorch implementation of Diliberto--Straus Networks
-(DS-Net), the controlled synthetic row/column offset-recovery benchmark, and the
-matched-budget PDE, vision, and GPU latency benchmarks reported in the IMLO 2026
-study. All synthetic offset-recovery inputs and target grids are generated
-locally from recorded seeds.
+This repository contains the PyTorch implementation of **Diliberto--Straus Networks (DS-Net)** (`SpatialDSLayer`), the custom inference-only **Triton fused kernel** (`fused_ds_triton.py`), and the matched-budget (~50,000-parameter) PDE, visual recognition, ablation, and GPU latency benchmarks reported in our IMLO 2026 study.
 
-## Reproduce the offset-recovery experiment on CPU
+## Verify recorded benchmark results
 
-Use Python 3.10 or newer in a fresh virtual environment. Run these commands
-from the repository root. The full run takes about a minute of model training
-on a two-thread CPU setup.
+All reported numerical results are stored under `results/benchmarks/`. To validate integrity and print the headline tables with only the Python standard library:
 
 ```sh
-python -m pip install -r requirements-offset.txt --index-url https://download.pytorch.org/whl/cpu
-python -m experiments_paper.exp15_offset_recovery --output-dir runs/offset_recovery
 python scripts/verify_results.py
 ```
 
-The first command uses the PyTorch CPU wheel index for Windows or Linux.
-On macOS, use the same requirements file with the default pip index.
-A fresh run writes `config.json`, `runs.csv`, and `summary.csv` under
-`runs/offset_recovery`. Reference outputs are stored under
-`results/offset_recovery`. The verifier reads the reference outputs by default;
-to check a fresh run, pass its directory via:
+To regenerate the two-panel summary figure (Burgers PDE MSE and NVIDIA L4 FP32 latency) with Matplotlib:
 
 ```sh
-python scripts/verify_results.py --offset-dir runs/offset_recovery
+python scripts/plot_dsnet_overview.py --output runs/dsnet_overview.png
 ```
 
-Compare numerical metrics against the recorded outputs within floating-point
-tolerance, and expect training durations to vary by machine.
+## Architecture Overview
 
-The held-out MSE figure can be regenerated with Matplotlib using:
+`experiments_paper/ds_layers.py` implements `SpatialDSLayer`, a differentiable coordinate-leveling block inspired by the classical Diliberto--Straus successive leveling algorithm. Along each spatial axis, the layer computes a numerically stable log-sum-exp soft envelope midpoint $\tilde{m}_d(z; \beta)$ with learnable inverse temperature $\beta = 0.25 + \operatorname{softplus}(\rho)$ (initialized at $\beta = 15$), channel-wise sigmoid gates $\sigma(g_d)$, and channel-wise scales $s_d$, applied sequentially across orthogonal axes ($\mathcal{L}_y(\mathcal{L}_x(r))$). Each block adds only $4C + 1$ trainable scalars.
 
-```sh
-python scripts/plot_offset_recovery.py
-```
+## Reproducing the Benchmarks
 
-It reads `results/offset_recovery/summary.csv` by default and accepts a freshly
-generated CSV via `--summary`.
-
-### Controlled experiment design
-
-- **Data:** 512 training and 256 held-out $24 \times 24$ grids. Each target sums
-  four periodic cosine waves with strictly nonzero spatial frequencies along
-  both axes. Training offsets are independent Gaussian row and column terms
-  scaled by a uniform multiplier in $[0, 0.75]$.
-- **Evaluation conditions:** Shared held-out grids across all models and five
-  conditions: clean, 0.75 offsets, 1.5 strong offsets, a localized Gaussian
-  bump, and a valid-axis-signal control presenting the exact 0.75 inputs while
-  requiring the axis-aligned signal to be preserved.
-- **Models:** Identity, direct two-way mean-centering, and direct fixed DS serve
-  as deterministic baselines. Three width-16 CNNs share identical circular-padded
-  convolutions, initialization seeds, and data order, differing only on the
-  residual branch (identity, two-way mean-centering, or learnable
-  `SpatialDSLayer`, which adds 65 parameters to 2,625).
-- **Training:** AdamW with learning rate 0.002, batch size 32, 30 epochs, seeds
-  0, 1, 2. Evaluation records MSE and the 95th percentile of per-grid maximum
-  absolute error (`q95`), reporting sample standard deviations across CNN seeds
-  and a single deterministic result per condition for direct baselines.
-
-## Matched-budget PDE, vision, and GPU latency benchmarks
-
-Install the full dependencies to rerun the GPU benchmarks. Use compatible
-PyTorch and torchvision CUDA builds; fused-kernel timing also requires Triton on
-a supported Linux/CUDA environment. The STL-10 and latency runs were recorded on
-an NVIDIA L4 GPU (PyTorch 2.11.0+cu128, torchvision 0.26.0+cu128).
+Use Python 3.10 or newer with compatible PyTorch and torchvision CUDA builds. Fused-kernel timing requires Triton on a supported Linux/CUDA GPU (our GPU benchmarks were recorded on an NVIDIA L4 with PyTorch 2.11.0+cu128 and torchvision 0.26.0+cu128).
 
 ```sh
 python -m pip install -r requirements.txt
+```
+
+### 1. Continuous Physical Fields & Mechanistic Ablations
+
+```sh
+# 64x64 viscous Burgers PDE operator regression (12 models, 3 seeds, ~50k params)
 python -m experiments_paper.exp02_burgers_operator --device cuda --seeds 0 1 2 --epochs 100 --batch-size 16 --output-dir runs/burgers
+
+# Eight-way DS component ablation (sequential vs. simultaneous, gating, scaling, beta)
+python -m experiments_paper.exp03_ds_ablation --device cuda --seeds 0 1 2 --epochs 100 --batch-size 16 --output-dir runs/ablation
+
+# 32x32 2x2 architecture-by-loss factorial control
 python -m experiments_paper.exp07_architecture_loss_factorial --device cuda --seeds 0 1 2 --grid-x 32 --grid-t 32 --train-samples 300 --test-samples 80 --epochs 25 --batch-size 16 --output-dir runs/factorial
+
+# Parameterized 2D static-shock boundary-condition benchmark
+python -m experiments_paper.exp01_static_shocks --device cuda --seeds 0 1 2 --epochs 100 --batch-size 16 --output-dir runs/static_shocks
+```
+
+### 2. Matched-Budget Visual Recognition
+
+```sh
+# Grayscale benchmarks (MNIST, Fashion-MNIST, USPS; 3 seeds, ~50k params)
 python -m experiments_paper.exp04_clean_grayscale --device cuda --seeds 0 1 2 --epochs 50 --batch-size 128 --output-dir runs/grayscale --save-checkpoints
+
+# Low-data Fashion-MNIST sample efficiency (10% and 25% subsets, 75 epochs)
 python -m experiments_paper.exp06_clean_sample_efficiency --device cuda --datasets fashion_mnist --fractions 0.10 0.25 --seeds 0 1 2 --epochs 75 --batch-size 128 --output-dir runs/fashion_subsets
+
+# Native 96x96 STL-10 (5,000 labeled train / 8,000 test; completed archive covers seeds 0 and 1)
 python -m experiments_paper.exp14_stl10 --device cuda --seeds 0 1 --epochs 50 --batch-size 64 --output-dir runs/stl10 --save-checkpoints
+```
+
+### 3. GPU Latency Profiling & Fused Triton Kernel
+
+```sh
+# FP32 & FP16 inference (batch 1 / batch 64), training step timing, and Triton fused kernel
 python -m experiments_paper.exp12_fashion_efficiency --device cuda --checkpoint-results runs/grayscale --output-dir runs/fashion_latency
 ```
 
-The STL-10 command uses only the 5,000 labeled training images and 8,000 test
-images at native $96 \times 96$ resolution; recorded runs cover seeds 0 and 1
-(18 completed runs). Fashion-MNIST latency measurements use seed-0 final
-checkpoints across five timing trials (recreated timings depend on the GPU and
-software stack).
+## Recorded Results Structure
 
-Recorded CSV and JSONL outputs for these benchmarks are included under
-`results/benchmarks/`. Raw datasets and checkpoint binaries can be regenerated
-with the scripts above and are excluded from this repository.
+- `results/benchmarks/exp02_burgers_operator.csv` — 64×64 viscous Burgers ID/OOD results (12 models, 3 seeds)
+- `results/benchmarks/exp03_ds_ablation.csv` — Sequential vs. simultaneous and component ablations
+- `results/benchmarks/exp07_factorial.csv` — 32×32 architecture-by-loss factorial pilot
+- `results/benchmarks/exp08_resolution_ood.csv` — Zero-shot 32×32 → 64×64 resolution transfer
+- `results/benchmarks/exp01_static_shocks.csv` — Parameterized static-shock stress test
+- `results/benchmarks/exp04_clean_grayscale.csv` — MNIST, Fashion-MNIST, and USPS 3-seed aggregates
+- `results/benchmarks/exp06_sample_efficiency.jsonl` — Low-data Fashion-MNIST subsets
+- `results/benchmarks/stl10/runs.jsonl` — Native 96×96 STL-10 (18 completed runs across seeds 0 and 1)
+- `results/benchmarks/fashion_latency/runs.jsonl` — NVIDIA L4 FP32/FP16 eager & fused Triton latency records
+
+Raw datasets and checkpoint binaries can be regenerated with the commands above and are excluded from this repository.

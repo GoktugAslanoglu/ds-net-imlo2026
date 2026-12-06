@@ -1,6 +1,5 @@
-"""Validate and summarize the recorded benchmark and offset-recovery results."""
+"""Validate and summarize all recorded DS-Net benchmark results."""
 
-import argparse
 import csv
 import json
 import math
@@ -9,11 +8,11 @@ from collections import defaultdict
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[1] / "results"
+ROOT = Path(__file__).resolve().parents[1] / "results" / "benchmarks"
 
 
-def load_records(name, total, seeds=None):
-    path = ROOT / "benchmarks" / name / "runs.jsonl"
+def load_jsonl_records(name, total, seeds=None):
+    path = ROOT / name / "runs.jsonl"
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     grouped = defaultdict(dict)
     for row in rows:
@@ -27,59 +26,83 @@ def load_records(name, total, seeds=None):
     return grouped
 
 
-def accuracy_report(name, total, seeds):
-    groups = load_records(name, total, seeds)
+def load_csv_summary(filename):
+    path = ROOT / filename
+    data = defaultdict(dict)
+    with path.open(newline="", encoding="utf-8") as file:
+        for row in csv.DictReader(file):
+            mean = float(row["mean"])
+            sd = float(row["sample_std"])
+            assert math.isfinite(mean) and math.isfinite(sd), (filename, row)
+            data[row["model"]][row["metric"]] = (mean, sd)
+    assert data, filename
+    return data
+
+
+def main():
+    burgers = load_csv_summary("exp02_burgers_operator.csv")
+    print("Viscous Burgers 64x64 PDE (ID MSE / OOD MSE, 3 seeds):")
+    for model in (
+        "FNO-2D",
+        "Spatial DS-Net (Ours)",
+        "ConvGRU (Recurrent)",
+        "Dilated ResNet-2D",
+        "ResNet-2D (Baseline)",
+        "Plain ConvNet (No Skip)",
+    ):
+        id_m, id_s = burgers[model]["id_mse"]
+        ood_m, ood_s = burgers[model]["ood_mse"]
+        print(f"  {model:24} ID={id_m:.6f}+/-{id_s:.6f}  OOD={ood_m:.5f}+/-{ood_s:.5f}")
+
+    ablation = load_csv_summary("exp03_ds_ablation.csv")
+    print("DS Component Ablation (Burgers MSE, 3 seeds):")
+    for variant in ("Full DS (x->t)", "Fixed beta=15", "Simultaneous"):
+        m, s = ablation[variant]["mse"]
+        print(f"  {variant:24} {m:.6f}+/-{s:.6f}")
+
+    load_csv_summary("exp01_static_shocks.csv")
+    load_csv_summary("exp07_factorial.csv")
+    load_csv_summary("exp08_resolution_ood.csv")
+
+    gray = load_csv_summary("exp04_clean_grayscale.csv")
+    print("Grayscale Vision (DS-Net accuracy, 3 seeds):")
+    for ds in ("mnist", "fashion_mnist", "usps"):
+        m, s = gray[f"{ds}/Spatial DS-Net (Ours)"]["test_accuracy"]
+        print(f"  {ds:24} {m:.2f} +/- {s:.2f}%")
+
+    sample_eff = [
+        json.loads(line)
+        for line in (ROOT / "exp06_sample_efficiency.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(sample_eff) >= 18
+
+    stl = load_jsonl_records("stl10", 18, {0, 1})
+    print("STL-10 96x96 (18 runs, seeds 0-1):")
     summary = []
-    for model, group in groups.items():
+    for model, group in stl.items():
         values = [row["metrics"]["test_accuracy"] for row in group.values()]
         params = {row["parameters"] for row in group.values()}
         assert len(params) == 1 and 46000 <= next(iter(params)) <= 54000
         summary.append((statistics.mean(values), statistics.stdev(values), model))
-    print(f"{name} ({total} runs):")
     for mean, sd, model in sorted(summary, reverse=True):
         print(f"  {mean:6.2f} +/- {sd:.2f}%  {model}")
 
-
-def offset_report(path):
-    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
-    assert config["quick"] is False and config["epochs"] == 30
-    with (path / "runs.csv").open(newline="", encoding="utf-8") as file:
-        rows = list(csv.DictReader(file))
-    with (path / "summary.csv").open(newline="", encoding="utf-8") as file:
-        summary = list(csv.DictReader(file))
-    groups = defaultdict(dict)
-    for row in rows:
-        key = row["model"], row["condition"]
-        assert row["seed"] not in groups[key], key
-        assert all(math.isfinite(float(row[metric])) for metric in
-                   ("mse", "q95_sample_max_abs", "training_seconds")), key
-        groups[key][row["seed"]] = row
-    assert len(rows) == 60 and len(groups) == len(summary) == 30
-    assert len({(row["model"], row["condition"]) for row in summary}) == 30
-    print("Offset recovery (held-out MSE):")
-    for row in summary:
-        model, condition = row["model"], row["condition"]
-        group = groups[model, condition]
-        assert set(group) == ({"0", "1", "2"} if model.endswith("CNN") else {""})
-        assert len(group) == int(row["runs"])
-        for metric in ("mse", "q95_sample_max_abs"):
-            values = [float(run[metric]) for run in group.values()]
-            assert math.isclose(statistics.mean(values), float(row[f"{metric}_mean"]))
-            if len(group) > 1:
-                assert math.isclose(statistics.stdev(values), float(row[f"{metric}_sample_sd"]))
-        print(f"  {model:18} {condition:24} {float(row['mse_mean']):.6g}")
+    load_jsonl_records("fashion_accuracy", 11, {0})
+    timing = load_jsonl_records("fashion_latency", 470)
+    print("NVIDIA L4 FP32 Latency (Fashion-MNIST, 5 trials):")
+    for key in (
+        "eager/fp32/b1/Spatial DS-Net (Ours)",
+        "fused_triton/fp32/b1/Spatial DS-Net (Fused Triton)",
+        "eager/fp32/b1/ResNet-2D (Baseline)",
+        "eager/fp32/b64/Spatial DS-Net (Ours)",
+        "fused_triton/fp32/b64/Spatial DS-Net (Fused Triton)",
+        "eager/fp32/b64/ResNet-2D (Baseline)",
+    ):
+        group = timing[key]
+        assert len(group) == 5
+        p50 = statistics.mean(row["metrics"]["cuda_event_ms_p50"] for row in group.values())
+        print(f"  {key:52} {p50:.3f} ms")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--offset-dir", type=Path, default=ROOT / "offset_recovery")
-    offset_report(parser.parse_args().offset_dir)
-    accuracy_report("stl10", 18, {0, 1})
-    load_records("fashion_accuracy", 11, {0})
-    timing = load_records("fashion_latency", 470)
-    for model in ("Spatial DS-Net (Ours)", "ResNet-2D (Baseline)"):
-        for batch in (1, 64):
-            group = timing[f"eager/fp32/b{batch}/{model}"]
-            assert len(group) == 5
-            p50 = statistics.mean(row["metrics"]["cuda_event_ms_p50"] for row in group.values())
-            print(f"Fashion FP32 batch {batch}, {model}: {p50:.3f} ms")
+    main()
